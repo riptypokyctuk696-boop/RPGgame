@@ -126,21 +126,21 @@ function encounterOptions(id){
   return (WORLD.places[id].encounters||[]).filter(key=>!state.clear.includes(key))
     .map(key=>({id:key,enemy:WORLD.encounters[key].enemy,title:WORLD.encounters[key].name}));
 }
-function eventContext(){
+function eventContext(query=''){
   const routes=[state.place,...routeFrom(state.place)];
   return {
     player:state.profile,party:combatSnapshot().party,
     location:state.place,
     scenes:routes.map(id=>({id,name:WORLD.places[id].name,npc:WORLD.places[id].npc,
       entry:WORLD.places[id].entry,encounters:encounterOptions(id)})),
-    flags:state.storyFlags,cleared:state.clear,history:state.log.slice(-10)
+    flags:state.storyFlags,cleared:state.clear,history:state.log.slice(-10),memory:recallMemory(query||state.log.slice(-3).map(r=>r.text).join(' ')),facts:state.facts.slice(-30)
   };
 }
 function parseEvents(raw){
   const text=raw.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi,'');
   let result;
   try{result=JSON.parse(text)}catch{throw Error('事件提取需要有效的 JSON。')}
-  if(!Array.isArray(result?.events)||result.events.length>8) throw Error('事件提取格式有误。');
+  if(!Array.isArray(result?.events)||result.events.length>16||result.events.some(e=>!e||!['move','battle','scene','fact'].includes(e.type)||typeof e.id!=='string'||typeof e.quote!=='string')) throw Error('事件提取格式有误。');
   return result.events;
 }
 function eventCandidates(turn,events){
@@ -155,13 +155,13 @@ function eventCandidates(turn,events){
     return [{type:event.type,id:event.id,quote,position}];
   }).sort((a,b)=>a.position-b.position);
 }
-function commitNarrative(turn,events){
-  if(state.narrative?.id!==turn.id) return;
+function commitNarrative(turn,events,{skipped=false}={}){
+  if(state.narrative?.id!==turn.id||state.receipts.some(r=>r.id===turn.id)) return;
   if(turn.kind==='action') append(state.profile.name,turn.action,'player');
   append(turn.kind==='battle'?'战后剧情':place().name,turn.story);
   const applied=[];
   for(const event of eventCandidates(turn,events)){
-    if(applied.some(item=>item.type===event.type&&item.id===event.id)) continue;
+    if(applied.some(item=>item.type===event.type&&item.id===event.id&&(event.type!=='fact'||item.quote===event.quote))) continue;
     if(event.type==='move'&&routeFrom(state.place).includes(event.id)){
       const destination=WORLD.places[event.id];
       if(!event.quote.includes(destination.name)||!/抵达|到达|来到|走进|进入|踏入|踏进|回到|登上|站在/.test(event.quote)) continue;
@@ -182,11 +182,13 @@ function commitNarrative(turn,events){
       if(event.id==='lantern') unlock('lantern');
       if(event.id==='seal') append('任务','接下归还灰铃铜印的委托。','result');
       if(event.id==='sealReturn') append('任务','已归还灰铃铜印。','result');
+    }else if(event.type==='fact'&&event.id==='memory'){
+      if(!state.facts.some(f=>f.quote===event.quote))state.facts.push({turn:turn.id,quote:event.quote});
     }else continue;
     applied.push(event);
   }
   state.storyLedger.push({id:turn.id,origin:turn.kind,events:applied});
-  if(state.storyLedger.length>60) state.storyLedger.shift();
+  receipt(turn.id,'narrative',{origin:turn.kind,events:applied,skipped});
   if(turn.kind==='battle') state.reportQueue=null;
   state.narrative=null;
   notice='';
@@ -199,7 +201,7 @@ function narrativePanel(){
 }
 function storyJournal(){
   const quest=state.storyFlags.sealReturn?'已完成 · 铜印交给了洛文':state.storyFlags.seal?'进行中 · 将灰铃铜印交给洛文':'可以在渡铃镇向尤恩接取';
-  const labels={move:WORLD.places,battle:WORLD.encounters,scene:EVENT_RULES};
+  const labels={move:WORLD.places,battle:WORLD.encounters,scene:EVENT_RULES,fact:{memory:{name:'长期记忆'}}};
   open(heading('旅程记录')+'<div class="card"><strong>归还灰铃铜印</strong><p>'+quest+'</p></div><div class="stack">'+state.storyLedger.slice(-12).reverse().flatMap(turn=>turn.events.map(event=>'<div class="card"><strong>'+esc(labels[event.type][event.id].name)+'</strong><p class="sub">'+esc(event.quote)+'</p></div>')).join('')+'</div>');
 }
 function stageNarrative(kind,story,action=''){
@@ -216,11 +218,20 @@ async function extractNarrative(){
       rules:Object.fromEntries(Object.entries(EVENT_RULES).map(([id,rule])=>[id,{name:rule.name,place:rule.place}])),
       story:turn.story
     };
-    const raw=await request(api,[
-      {role:'system',content:'提取最新中文正文中已经发生的游戏事件。只输出 JSON {"events":[{"type":"move|battle|scene","id":"配置中的ID","quote":"正文里连续、逐字相同的原句"}]}。无事件时返回空数组。按发生顺序，保留每个事件最短的完整证据分句。move 只处理实际抵达地点。battle 只处理玩家队伍与怪物已经遭遇交战，停在准备交手处。scene 使用给定规则 ID：lantern 是亲手点亮风灯；seal 是确实接下铜印；sealReturn 是确实将铜印交还洛文。引语应包含具体地点名、敌人名或道具名及动作。传闻、计划、假设、回忆、未遂和旁人交战忽略。不要提取战斗胜负和数值变化。'},
+    const messages=[
+      {role:'system',content:'提取最新中文正文中已经发生的游戏事件。只输出 JSON {"events":[{"type":"move|battle|scene|fact","id":"配置中的ID","quote":"正文里连续、逐字相同的原句"}]}。无事件时返回空数组。按发生顺序，保留每个事件最短的完整证据分句。move 只处理实际抵达地点。battle 只处理玩家队伍与怪物已经遭遇交战，停在准备交手处。scene 使用给定规则 ID：lantern 是亲手点亮风灯；seal 是确实接下铜印；sealReturn 是确实将铜印交还洛文。引语应包含具体地点名、敌人名或道具名及动作。传闻、计划、假设、回忆、未遂和旁人交战忽略。fact 使用 ID memory，记录已经发生的约定、重要人际关系变化或明确线索，逐字引用证据，不修改数值。不要提取战斗胜负和数值变化。'},
       {role:'user',content:JSON.stringify(input)}
-    ]);
-    commitNarrative(turn,parseEvents(raw));
+    ];
+    let events;
+    const raw=await request(api,messages);
+    try{events=parseEvents(raw)}catch{
+      events=parseEvents(await request(api,[...messages,{role:'assistant',content:raw},{role:'user',content:'上次格式不合法，请严格返回 JSON 对象，包含 events 数组，无事件则为空数组。'}]));
+    }
+    // 只在正文有明显变化线索、初次提取为空时复核，避免对普通对白重复调用。
+    if(!events.length&&/抵达|到达|点燃|交还|接过铜印|答应|约定|袭来|攻击/.test(turn.story)){
+      try{events=parseEvents(await request(api,[...messages,{role:'user',content:'复核是否遗漏已发生的场景、战斗或重要约定；如果没有，返回空数组。'}]))}catch{/* 初次合法的空结果仍有效 */}
+    }
+    commitNarrative(turn,events);
   }catch(error){
     notice=(error.message||'事件识别失败。')+' 正文已保存，可以重试识别或仅保留正文。';
   }
@@ -236,7 +247,105 @@ const SAVE_KEY = 'ashbell-story-alpha-save-v1';
 const API_KEY = 'ashbell-story-alpha-api-v1';
 const $ = id => document.getElementById(id);
 function read(key){try{return JSON.parse(localStorage.getItem(key))}catch{return null}}
-let state = read(SAVE_KEY);
+const SAVE_SCHEMA=2, SLOT_KEY=SAVE_KEY+'-slot-', MAX_CHECKPOINTS=12;
+const clone=value=>JSON.parse(JSON.stringify(value));
+function normalizeSave(value){
+  if(!value||typeof value!=='object'||Array.isArray(value)||Number(value.schema||1)>SAVE_SCHEMA||
+     !value.profile||!Object.hasOwn(WORLD.classes,value.profile.role)||typeof value.profile.name!=='string'||
+     !Object.hasOwn(WORLD.places,value.place)||!Array.isArray(value.party)||!value.party.length||
+     !value.party.every(u=>u&&typeof u.name==='string'&&typeof u.id==='string'&&Number.isFinite(u.hp)&&Number.isFinite(u.max)&&u.hp>=0&&u.hp<=u.max&&u.max>0&&Number.isFinite(u.mp)&&Number.isFinite(u.maxMp)&&u.mp>=0&&u.mp<=u.maxMp)||
+     !Array.isArray(value.log)||!value.log.every(r=>r&&typeof r.who==='string'&&typeof r.text==='string')||
+     !Array.isArray(value.clear)||!Array.isArray(value.visited)||!Array.isArray(value.gallery)||
+     !['xp','potions','wins'].every(k=>Number.isSafeInteger(value[k])&&value[k]>=0)||
+     value.clear.some(k=>!Object.hasOwn(WORLD.encounters,k))||value.visited.some(k=>!Object.hasOwn(WORLD.places,k))||value.gallery.some(k=>!Object.hasOwn(WORLD.cgs,k))||
+     (value.pending&&!Object.hasOwn(WORLD.encounters,value.pending))||
+     (value.battle&&(!Object.hasOwn(WORLD.encounters,value.battle.id)||!Array.isArray(value.battle.log)||!value.battle.enemy||!Number.isFinite(value.battle.enemy.hp)||!Number.isFinite(value.battle.enemy.max)||!Number.isInteger(value.battle.round)||!Array.isArray(value.battle.guard)||(!value.battle.result&&(!value.party[value.battle.actor]||value.party[value.battle.actor].hp<=0))))||
+     (value.narrative&&(!['opening','action','battle'].includes(value.narrative.kind)||typeof value.narrative.id!=='string'||typeof value.narrative.story!=='string'))) throw Error('存档版本或关键字段不合法。');
+  const v=clone(value);
+  v.schema=SAVE_SCHEMA;
+  v.archive=Array.isArray(v.archive)?v.archive:v.log.slice();
+  v.receipts=Array.isArray(v.receipts)?v.receipts:[];
+  v.checkpoints=Array.isArray(v.checkpoints)?v.checkpoints.slice(-MAX_CHECKPOINTS):[];
+  v.storyLedger=Array.isArray(v.storyLedger)?v.storyLedger:[];
+  v.storyFlags=v.storyFlags&&typeof v.storyFlags==='object'?v.storyFlags:{};
+  v.reports=Array.isArray(v.reports)?v.reports:[];
+  v.storySequence=Math.max(Number(v.storySequence)||0,...v.storyLedger.map(r=>Number(String(r.id).split('-').pop())||0),Number(String(v.narrative?.id).split('-').pop())||0);
+  v.battleSequence=Math.max(Number(v.battleSequence)||0,...v.reports.map(r=>Number(String(r.id).split('-').pop())||0),Number(String(v.battle?.reportId).split('-').pop())||0);
+  v.txSequence=Number(v.txSequence)||0;
+  v.facts=Array.isArray(v.facts)?v.facts:[];
+  if(!v.archive.every(r=>r&&typeof r.who==='string'&&typeof r.text==='string')||
+     !v.storyLedger.every(r=>r&&typeof r.id==='string'&&Array.isArray(r.events)&&r.events.every(e=>e&&typeof e.quote==='string'&&((e.type==='move'&&Object.hasOwn(WORLD.places,e.id))||(e.type==='battle'&&Object.hasOwn(WORLD.encounters,e.id))||(e.type==='scene'&&Object.hasOwn(EVENT_RULES,e.id))||e.type==='fact')))||
+     !v.receipts.every(r=>r&&typeof r.id==='string')||
+     !v.reports.every(r=>r&&typeof r.id==='string'&&r.encounter&&typeof r.encounter.enemy==='string'&&r.atEnd&&Array.isArray(r.atEnd.party)&&r.atEnd.party.every(u=>u&&typeof u.name==='string'&&Number.isFinite(u.hp)&&Number.isFinite(u.max)&&Number.isFinite(u.mp)&&Number.isFinite(u.maxMp))&&Array.isArray(r.cg)&&Number.isFinite(r.rounds)&&Number.isFinite(r.xp))||
+     !v.facts.every(f=>f&&typeof f.quote==='string')||
+     !v.checkpoints.every(c=>c&&typeof c.label==='string'&&c.snapshot&&Number.isInteger(c.archiveLength)&&c.archiveLength>=0&&c.archiveLength<=v.archive.length&&Number.isInteger(c.receiptLength)&&c.receiptLength>=0&&c.receiptLength<=v.receipts.length&&Number.isInteger(c.ledgerLength)&&c.ledgerLength>=0&&c.ledgerLength<=v.storyLedger.length)) throw Error('存档历史记录损坏。');
+  return v;
+}
+let loadError='';
+let state=null;
+try{const old=read(SAVE_KEY);if(old) state=normalizeSave(old)}catch(e){loadError='当前自动存档无法加载：'+e.message}
+function checkpoint(label){
+  if(!state)return;
+  const {archive,log,receipts,storyLedger,checkpoints,...snapshot}=state;
+  checkpoints.push({label,archiveLength:archive.length,receiptLength:receipts.length,ledgerLength:storyLedger.length,snapshot:clone(snapshot)});
+  if(checkpoints.length>MAX_CHECKPOINTS)checkpoints.shift();
+}
+function rollback(){
+  if(busy||!state?.checkpoints.length)return;
+  const c=state.checkpoints.at(-1);
+  const archive=state.archive.slice(0,c.archiveLength), receipts=state.receipts.slice(0,c.receiptLength), storyLedger=state.storyLedger.slice(0,c.ledgerLength);
+  const next=normalizeSave({...clone(c.snapshot),archive,log:archive.slice(-160),receipts,storyLedger,checkpoints:state.checkpoints.slice(0,-1)});
+  state=next;draft='';notice='已回滚：'+c.label;close();screen='game';save();render();if(state.battle)battleDialog();
+}
+function receipt(id,kind,details){
+  if(state.receipts.some(r=>r.id===id))return false;
+  state.receipts.push({id,kind,...clone(details)});return true;
+}
+function localReceipt(kind,details={}){
+  return receipt('local-'+(++state.txSequence),kind,details);
+}
+function memoryTerms(text){
+  const t=String(text||'').toLowerCase().normalize('NFKC');
+  const terms=t.match(/[a-z0-9]{2,}|[\p{Script=Han}]+/gu)||[];
+  return new Set(terms.flatMap(w=>/^[\p{Script=Han}]+$/u.test(w)?[...w].slice(0,-1).map((c,i)=>c+[...w][i+1]):[w]));
+}
+function recallMemory(query,limit=8){
+  const terms=memoryTerms(query), cutoff=Math.max(0,state.archive.length-10);
+  return state.archive.slice(0,cutoff).map((r,i)=>{
+    const text=r.who+'：'+r.text, words=memoryTerms(text);
+    let score=0;for(const w of terms)if(words.has(w))score++;
+    if(score&&/约定|承诺|秘密|线索|委托|答应|答复|约好/.test(text))score+=2;
+    return {i,text,score};
+  }).filter(r=>r.score>0).sort((a,b)=>b.score-a.score||b.i-a.i).slice(0,limit).sort((a,b)=>a.i-b.i).map(r=>({index:r.i,text:r.text.slice(0,1200)}));
+}
+function savesDialog(){
+  const rows=[1,2,3].map(i=>{
+    const v=read(SLOT_KEY+i);return '<div class="card stack"><strong>存档 '+i+'</strong><p>'+esc(v?((v.data?.profile?.name||'未知')+' · '+(WORLD.places[v.data?.place]?.name||'未知地点')+' · '+(v.savedAt||'')):'空槽位')+'</p><div class="row">'+btn('slot-save:'+i,'保存','primary',!state||busy)+btn('slot-load:'+i,'读取','quiet',!v||busy)+btn('slot-delete:'+i,'删除','quiet',!v||busy)+'</div></div>';
+  }).join('');
+  open(heading('存档管理')+'<p class="sub">自动存档与三个本地槽位；导出 JSON 可手动迁移。API 密钥不随存档保存。</p><p class="alert" id="save-status"></p><div class="stack">'+rows+'</div><div class="row">'+btn('save-export','导出当前存档','quiet',!state||busy)+'<label>导入 JSON<input id="save-import" type="file" accept=".json,application/json" '+(busy?'disabled':'')+'></label></div>');
+}
+function saveStatus(message){const el=$('save-status');if(el)el.textContent=message}
+function packSave(){return {format:'ashbell-save',version:SAVE_SCHEMA,savedAt:new Date().toISOString(),data:clone(state)}}
+function unpackSave(payload){if(payload?.format==='ashbell-save'&&payload.version>SAVE_SCHEMA)throw Error('存档来自更高版本。');return normalizeSave(payload?.format==='ashbell-save'?payload.data:payload)}
+function activateSave(next){
+  // 先持久化，再替换内存；写入失败不会覆盖当前旅程。
+  localStorage.setItem(SAVE_KEY,JSON.stringify(next));state=next;screen='game';draft='';notice='存档已读取。';close();render();if(state.battle)battleDialog();
+}
+function slotAction(action,arg){
+  if(busy||!['1','2','3'].includes(arg))return;
+  const key=SLOT_KEY+arg;
+  try{
+    if(action==='slot-save'&&state){if(read(key)&&!confirm('覆盖该槽位？'))return;localStorage.setItem(key,JSON.stringify(packSave()));savesDialog();saveStatus('保存成功。')}
+    if(action==='slot-load'){const v=read(key);if(v&&confirm('读取该槽位并替换当前自动存档？'))activateSave(unpackSave(v))}
+    if(action==='slot-delete'&&confirm('删除该槽位？')){localStorage.removeItem(key);savesDialog()}
+  }catch(e){saveStatus(e.message||'存档操作失败。')}
+}
+function exportSave(){
+  if(!state||busy)return;
+  const url=URL.createObjectURL(new Blob([JSON.stringify(packSave(),null,2)],{type:'application/json'}));
+  const a=document.createElement('a');a.href=url;a.download='ashbell-save.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
 if(state){
   state.reports ??= [];
   state.storyLedger ??= [];
@@ -254,7 +363,7 @@ if(state){
   if(state.battle) state.battle.log=state.battle.log.map(nameFix);
 }
 let api = {...(read(API_KEY) || {}), key:''};
-let screen = 'home', stage = 0, busy = false, mobile = '', notice = '', draft = '';
+let screen = 'home', stage = 0, busy = false, mobile = '', notice = loadError, draft = '';
 let profile = {name:'',background:'',role:'sword',companion:true,opening:''};
 const modal = $('modal');
 let cgVideoUrl=null;
@@ -275,14 +384,14 @@ function save(){
   catch{notice='浏览器无法写入存档，当前进度仍可在本页继续。'}
 }
 function append(who,text,kind=''){
-  state.log.push({who,text,kind});
+  const row={who,text,kind}; state.log.push(row); state.archive.push(row);
   if(state.log.length>160) state.log.shift();
 }
 function newGame(opening){
   const job=WORLD.classes[profile.role];
   const party=[{id:'hero',name:profile.name,role:job.name,portrait:'',hp:job.max,max:job.max,mp:job.mp,maxMp:job.mp}];
   if(profile.companion) party.push({...WORLD.companion,id:'nora',hp:WORLD.companion.max,mp:0,maxMp:0});
-  state={profile:{...profile},party,place:opening.start,openingPlace:opening.start,visited:[opening.start],clear:[],gallery:[],wins:0,xp:0,potions:2,pending:null,battle:null,reports:[],battleSequence:0,reportQueue:null,storyFlags:{},storyLedger:[],storySequence:0,narrative:null,log:[]};
+  state={profile:{...profile},party,place:opening.start,openingPlace:opening.start,visited:[opening.start],clear:[],gallery:[],wins:0,xp:0,potions:2,pending:null,battle:null,reports:[],battleSequence:0,reportQueue:null,storyFlags:{},storyLedger:[],storySequence:0,narrative:null,log:[],schema:SAVE_SCHEMA,archive:[],receipts:[],checkpoints:[],facts:[],txSequence:0};
   notice='';draft='';screen='game';
   stageNarrative('opening',opening.story);
   render();
@@ -294,19 +403,20 @@ function allowedPlace(id){return Boolean(Object.hasOwn(WORLD.places,id)&&(!WORLD
 function place(){return WORLD.places[state.place]}
 function validEncounter(id){return (place().encounters||[]).includes(id)&&!state.clear.includes(id)}
 function move(id){
-  if(busy||state.narrative||state.reportQueue||state.battle||state.pending||!allowedPlace(id)||state.place===id) return;
+  if(busy||state.narrative||state.reportQueue||state.battle||state.pending||!routeFrom(state.place).includes(id)) return;
+  checkpoint('地图移动');localReceipt('move',{from:state.place,to:id});
   state.place=id;
   if(!state.visited.includes(id)) state.visited.push(id);
   append(place().name,place().entry);
   notice=''; save(); close(); render();
 }
 function gameMenu(){
-  return '<header><div class="brand">'+WORLD.title+'</div><div class="row"><span class="sub">'+esc(api.model ? api.model+' · 剧情识别' : '离线剧情')+'</span>'+btn('settings','API 设置','quiet',busy)+btn('home','返回标题','quiet',busy)+'</div></header>';
+  return '<header><div class="brand">'+WORLD.title+'</div><div class="row"><span class="sub">'+esc(api.model ? api.model+' · 剧情识别' : '离线剧情')+'</span>'+btn('saves','存档管理','quiet',busy)+btn('settings','API 设置','quiet',busy)+btn('home','返回标题','quiet',busy)+'</div></header>';
 }
 function render(){
   const app=$('app');
   if(screen==='home'){
-    app.innerHTML='<main class="title-screen"><section class="title-copy" aria-labelledby="game-title"><h1 id="game-title">'+WORLD.title+'</h1><p>在灰钟边境，写下你想经历的第一幕。</p><nav class="title-actions" aria-label="旅程">'+(state?btn('resume','继续旅程','primary'):'')+btn('new','新建旅程',state?'':'primary')+btn('settings','API 设置')+btn('credits','素材署名','quiet')+'</nav></section></main>';
+    app.innerHTML='<main class="title-screen"><section class="title-copy" aria-labelledby="game-title"><h1 id="game-title">'+WORLD.title+'</h1><p>在灰钟边境，写下你想经历的第一幕。</p><nav class="title-actions" aria-label="旅程">'+(state?btn('resume','继续旅程','primary'):'')+btn('new','新建旅程',state?'':'primary')+btn('saves','存档管理')+btn('settings','API 设置')+btn('credits','素材署名','quiet')+'</nav><p class="alert">'+esc(notice)+'</p></section></main>';
     return;
   }
   if(screen==='wizard'){
@@ -316,18 +426,18 @@ function render(){
       '<div class="companion-preview">'+noraPortrait()+'<div class="stack"><div><h3>诺菈</h3><p class="gold">巡路剑士</p></div><p class="sub">负责往返雾松驿的巡路人。入队后可以独立行动，也会受到伤害。</p><label class="party-choice"><input id="hero-companion" type="checkbox" '+(profile.companion?'checked':'')+'> 开局邀请诺菈同行</label></div></div>',
       '<div class="card"><strong>'+esc(profile.name)+'</strong> · '+WORLD.classes[profile.role].name+'<p class="sub">'+(profile.companion?'诺菈同行':'独自出发')+'</p></div><label>你想要怎样开场？<textarea id="hero-opening" rows="5" maxlength="1200" '+(busy?'disabled':'')+' placeholder="例如：我在南下的空艇上和诺菈久别重逢，二人原本约好只喝一杯，空艇却临时在边境迫降。">'+esc(profile.opening)+'</textarea></label><p class="sub">可写地点、相遇方式和想要的气氛。留空由 AI 构思。开场会在剧情中交代诺菈与你的关系，以及这个世界的背景。</p>'+(state?'<p class="red">新开场生成后会覆盖当前本地存档。</p>':'')
     ];
-    app.innerHTML=gameMenu()+'<main class="sheet wizard stack"><div class="steps sub">'+steps.map((s,i)=>'<span class="'+(i===stage?'gold':'')+'">'+s+'</span>').join('　/　')+'</div><h2>'+steps[stage]+'</h2>'+content[stage]+'<p id="notice" class="alert" role="status">'+esc(notice)+'</p><div class="row spread">'+btn('prev','返回','quiet',busy)+btn('next',stage===2?(busy?'正在生成开场…':'生成开场'):'下一步','primary',busy)+'</div></main>';
+    app.innerHTML=gameMenu()+'<main class="sheet wizard stack"><div class="steps sub">'+steps.map((s,i)=>'<span class="'+(i===stage?'gold':'')+'">'+s+'</span>').join('　/　')+'</div><h2>'+steps[stage]+'</h2>'+content[stage]+'<p id="notice" class="alert" role="status">'+esc(notice)+'</p><div class="row spread">'+btn('prev','返回','quiet',busy)+btn('next',stage===2?(busy?'正在生成开场…':api.url&&api.model?'生成开场':'离线开始'):'下一步','primary',busy)+'</div></main>';
     return;
   }
   const d = Boolean(state.pending||state.battle||state.reportQueue||state.narrative||busy);
   const available=(place().encounters||[]).filter(validEncounter);
   const suggestions=place().actions.map((action,i)=>btn('suggest:'+i,action,'quiet',d));
   const queued=state.pending ? '<div class="card row spread"><div><strong>'+WORLD.encounters[state.pending].name+'</strong><p class="sub">遭遇已出现</p></div>'+btn('fight','进入战斗','primary')+btn('decline','先撤开','quiet')+'</div>' : state.battle ? btn('battle',state.battle.result?'查看战果':'继续战斗','primary') : state.narrative ? narrativePanel() : pendingReportCard();
-  const recent=state.log.map(row=>'<article class="entry '+row.kind+'"><b class="gold">'+esc(row.who)+'</b><p>'+esc(row.text)+'</p></article>').join('');
+  const recent=state.log.map(row=>'<article class="entry '+esc(row.kind)+'"><b class="gold">'+esc(row.who)+'</b><p>'+esc(row.text)+'</p></article>').join('');
   app.innerHTML=gameMenu()+'<nav class="tabs row">'+btn('mobile:left','队伍',mobile==='left'?'selected':'')+btn('mobile:right','地图与菜单',mobile==='right'?'selected':'')+'</nav><div class="layout">'
     +'<aside class="side stack '+(mobile==='left'?'visible':'')+'"><section class="sheet stack"><h3>旅队</h3>'+state.party.map(unit=>'<div class="unit stack">'+(unit.id==='nora'?noraPortrait():slot(unit.portrait,unit.name+'立绘'))+'<div>'+hp(unit)+'<small class="sub">'+esc(unit.role)+(unit.maxMp?' · MP '+unit.mp+'/'+unit.maxMp:'')+'</small></div></div>').join('')+'</section><section class="sheet stack"><h3>行囊</h3><div class="row spread"><span>伤药</span><strong>'+state.potions+'</strong></div><div class="row spread"><span>经验</span><strong>'+state.xp+'</strong></div>'+btn('rest','在渡铃镇休整','wide quiet',state.place!=='town'||d)+'</section></aside>'
     +'<main class="sheet story"><div class="story-head row spread"><div><p class="sub">灰钟边境　/　'+place().npc+'</p><h2>'+place().name+'</h2></div><span class="sub">已探索 '+state.visited.length+' / '+Object.keys(WORLD.places).length+'</span></div><div class="feed" id="feed" aria-label="剧情记录">'+recent+'</div><div class="composer stack">'+queued+'<div class="row">'+suggestions.join('')+available.filter(id=>!WORLD.encounters[id].optional).map(id=>btn('encounter:'+id,'调查 · '+WORLD.encounters[id].name,'',d)).join('')+'</div>'+huntMenu(available,d)+'<form id="action-form" class="row"><div class="grow"><textarea id="action-text" aria-label="行动" maxlength="700" placeholder="你想做什么？" '+(d?'disabled':'')+'>'+esc(draft)+'</textarea></div><button class="btn primary" '+(d?'disabled':'')+'>'+(busy?'续写中…':'提交行动')+'</button></form><p id="notice" class="alert" role="status">'+esc(notice)+'</p></div></main>'
-    +'<aside class="side stack '+(mobile==='right'?'visible':'')+'"><section class="sheet stack"><div class="row spread"><h3>边境地图</h3>'+btn('map','展开','quiet')+'</div>'+slot(place().art,place().name+'场景图')+'<div class="mini">'+Object.entries(WORLD.places).map(([id,p])=>btn('move:'+id,p.name+(!allowedPlace(id)?' · 锁定':''),id===state.place?'selected':'quiet',d||!allowedPlace(id)||id===state.place)).join('')+'</div></section><section class="sheet stack">'+btn('gallery','CG 回廊　'+state.gallery.length+' / '+Object.keys(WORLD.cgs).length,'wide')+btn('journal','旅程记录','wide quiet')+btn('reports','战报','wide quiet',!state.reports.length)+'<p class="sub">进度自动保存于此浏览器</p></section></aside></div>';
+    +'<aside class="side stack '+(mobile==='right'?'visible':'')+'"><section class="sheet stack"><div class="row spread"><h3>边境地图</h3>'+btn('map','展开','quiet')+'</div>'+slot(place().art,place().name+'场景图')+'<div class="mini">'+Object.entries(WORLD.places).map(([id,p])=>btn('move:'+id,p.name+(!allowedPlace(id)?' · 锁定':''),id===state.place?'selected':'quiet',d||!routeFrom(state.place).includes(id))).join('')+'</div></section><section class="sheet stack">'+btn('gallery','CG 回廊　'+state.gallery.length+' / '+Object.keys(WORLD.cgs).length,'wide')+btn('journal','旅程记录','wide quiet')+btn('rollback','回滚上一操作','wide quiet',busy||!state.checkpoints.length)+btn('reports','战报','wide quiet',!state.reports.length)+'<p class="sub">进度自动保存于此浏览器</p></section></aside></div>';
   $('feed').scrollTop=$('feed').scrollHeight;
 }
 function releaseCgVideo(){
@@ -344,7 +454,7 @@ function open(content){
 function close(){releaseCgVideo();if(modal.open) modal.close()}
 function mapDialog(){
   open(heading('灰钟边境')+'<div class="map">'+Object.entries(WORLD.places).map(([id,p])=>
-    '<button type="button" data-action="move:'+id+'" class="btn map-node '+(id===state.place?'selected':'')+'" '+(busy||state.pending||state.battle||state.narrative||state.reportQueue||!allowedPlace(id)||id===state.place?'disabled':'')+'><strong>'+p.name+'</strong><small class="sub">'+p.note+'</small></button>'
+    '<button type="button" data-action="move:'+id+'" class="btn map-node '+(id===state.place?'selected':'')+'" '+(busy||state.pending||state.battle||state.narrative||state.reportQueue||!routeFrom(state.place).includes(id)?'disabled':'')+'><strong>'+p.name+'</strong><small class="sub">'+p.note+'</small></button>'
   ).join('')+'</div>');
 }
 function gallery(id){
@@ -376,6 +486,7 @@ function queueEncounter(id,tell=true){
 }
 function beginBattle(){
   if(!state.pending||!validEncounter(state.pending)||state.battle) return;
+  if(!state.party.some(unit=>unit.hp>0)){notice='队伍无人可战斗，请先休整。';state.pending=null;save();render();return}
   const id=state.pending;
   const foe=WORLD.encounters[id];
   state.battle={id,reportId:'battle-'+(++state.battleSequence),placeId:state.place,opening:combatSnapshot(),
@@ -393,12 +504,12 @@ function battleDialog(){
   const actions=b.result
     ? btn('battle-end','回到剧情','primary')
     : '<p class="gold">轮到 '+esc(actor.name)+'</p><div class="row">'+btn('turn:attack','攻击','primary')+btn('turn:skill',actor.id==='hero'?job.skill+' · 2 MP':'突进',actor.id==='hero'?'':'quiet',actor.id==='hero'&&actor.mp<2)+btn('turn:guard','防御')+btn('turn:potion','伤药 · '+state.potions,'quiet',!state.potions||actor.hp===actor.max)+btn('turn:flee','撤退','quiet')+'</div>';
-  open(heading(foe.name,b.result?'battle-end':'close')+'<div class="fightfield stack"><div class="row spread"><span class="gold">第 '+b.round+' 回合</span><span class="sub">'+(b.result|| (b.round%3===0?'敌人蓄力，准备重击':'敌人准备普通攻击'))+'</span></div>'+slot(ENEMY_ART[foe.sprite]||foe.art,foe.enemy,'battle-sprite')+hp(b.enemy,true)+'<div class="fighters">'+partyView.map(unit=>'<div class="card">'+hp(unit)+'<small class="sub">'+(unit.hp===0?'倒下':unit.maxMp?'MP '+unit.mp+' / '+unit.maxMp:'巡路剑士')+'</small></div>').join('')+'</div></div><div id="fightlog" class="fightlog" role="log">'+b.log.map(line=>'<div>'+esc(line)+'</div>').join('')+'</div>'+actions);
+  open(heading(foe.name,b.result?'battle-end':'close')+'<div class="fightfield stack"><div class="row spread"><span class="gold">第 '+b.round+' 回合</span><span class="sub">'+(esc(b.result)|| (b.round%3===0?'敌人蓄力，准备重击':'敌人准备普通攻击'))+'</span></div>'+slot(ENEMY_ART[foe.sprite]||foe.art,foe.enemy,'battle-sprite')+hp(b.enemy,true)+'<div class="fighters">'+partyView.map(unit=>'<div class="card">'+hp(unit)+'<small class="sub">'+(unit.hp===0?'倒下':unit.maxMp?'MP '+unit.mp+' / '+unit.maxMp:'巡路剑士')+'</small></div>').join('')+'</div></div><div id="fightlog" class="fightlog" role="log">'+b.log.map(line=>'<div>'+esc(line)+'</div>').join('')+'</div>'+actions+'<div class="row">'+btn('rollback','回滚上一操作','quiet',busy||!state.checkpoints.length)+'</div>');
   $('fightlog').scrollTop=$('fightlog').scrollHeight;
 }
 function finish(outcome){
   const b=state.battle;
-  if(b.result) return;
+  if(b.result||!receipt(b.reportId,'battle-result',{outcome,encounter:b.id})) return;
   const foe=WORLD.encounters[b.id];
   const atEnd=combatSnapshot();
   const scene=outcome==='win'?foe.win:outcome==='loss'?foe.loss:'你们离开交战范围，遭遇仍留在原地。';
@@ -450,6 +561,7 @@ function archiveBattle(b,outcome,scene,atEnd,xp){
     events:b.events??[],scene
   };
   b.reportId=report.id;
+  if(state.reports.some(r=>r.id===report.id))return;
   state.reports.push(report);
   if(state.reports.length>20) state.reports.shift();
 }
@@ -466,12 +578,13 @@ function reportsDialog(){
     const party=report.atEnd.party.map(unit=>esc(unit.name)+' '+unit.hp+'/'+unit.max+' HP'+(unit.maxMp?' · '+unit.mp+'/'+unit.maxMp+' MP':'')).join('　');
     const items=report.before?' · 伤药消耗 '+(report.before.potions-report.atEnd.potions):'';
     const cg=report.cg.length?'<p class="sub">CG · '+esc(report.cg.join('、'))+'</p>':'';
-    return '<details class="card"><summary>'+esc(report.encounter.enemy)+' · '+esc(report.result)+' · '+report.rounds+' 回合</summary><p>'+esc(report.scene)+'</p><p class="sub">'+party+'</p><p class="sub">经验 +'+report.xp+items+'</p>'+cg+'</details>';
+    return '<details class="card"><summary>'+esc(report.encounter.enemy)+' · '+esc(report.result)+' · '+esc(report.rounds)+' 回合</summary><p>'+esc(report.scene)+'</p><p class="sub">'+party+'</p><p class="sub">经验 +'+esc(report.xp)+items+'</p>'+cg+'</details>';
   }).join('')+'</div>');
 }
 function leaveBattle(){
   const b=state.battle;
   if(!b?.result||busy) return;
+  checkpoint('离开战斗');localReceipt('leave-battle',{battleId:b.reportId});
   state.reportQueue=api.url&&api.model&&state.reports.some(report=>report.id===b.reportId)?b.reportId:null;
   state.battle=null;
   notice='';
@@ -487,8 +600,8 @@ async function continueBattleStory(){
   busy=true;
   render();
   try{
-    const {story}=await writeProse('battle',{player:state.profile,npc:place().npc,battle:report});
-    state.reportQueue=null;
+    const {story}=await writeProse('battle',{player:state.profile,npc:place().npc,battle:report,context:eventContext(report.scene)});
+    checkpoint('战后剧情');
     stageNarrative('battle',story);
     await extractNarrative();
   }catch(error){
@@ -506,9 +619,12 @@ function recover(){
 }
 function takeTurn(action){
   const b=state.battle;
-  if(!b||b.result) return;
+  if(busy||!b||b.result) return;
   const actor=state.party[b.actor];
   if(!actor||actor.hp<=0) return;
+  if(!['attack','skill','guard','potion','flee'].includes(action)||action==='potion'&&(!state.potions||actor.hp===actor.max)||action==='skill'&&actor.id==='hero'&&actor.mp<2)return;
+  checkpoint('战斗：'+action);
+  localReceipt('combat-action',{battleId:b.reportId,round:b.round,actor:actor.id,action});
   const job=WORLD.classes[state.profile.role];
   if(action==='flee'){
     recordTurn(b,{kind:'retreat',actor:actor.name});
@@ -654,7 +770,7 @@ async function writeProse(kind,input){
 }
 async function generateOpening(){
   if(busy) return;
-  if(!api.url||!api.model){showNotice('请先在 API 设置中填写地址和模型。');return}
+  if(!api.url||!api.model){newGame({start:'town',story:WORLD.places.town.entry});commitNarrative(state.narrative,[]);render();return}
   notice='';
   busy=true;
   render();
@@ -670,6 +786,7 @@ async function advance(action){
   action=action.trim().slice(0,700);
   notice='';draft=action;
   if(!api.url||!api.model){
+    checkpoint('离线行动');localReceipt('offline-action',{action});
     append(state.profile.name,action,'player');
     const available=(place().encounters||[]).filter(validEncounter);
     if(available.length&&(/调查|检查|靠近|查看|攻击|过去|上楼/.test(action))) queueEncounter(available[0]);
@@ -679,7 +796,8 @@ async function advance(action){
   busy=true;
   render();
   try{
-    const {story}=await writeProse('action',{context:eventContext(),action});
+    const {story}=await writeProse('action',{context:eventContext(action),action});
+    checkpoint('剧情行动');
     stageNarrative('action',story,action);
     draft='';
     await extractNarrative();
@@ -730,6 +848,7 @@ async function apiAction(action){
 }
 document.addEventListener('input',event=>{
   const field=event.target;
+  if(field.id==='save-import'&&field.files?.[0]&&!busy){const file=field.files[0];(async()=>{try{if(file.size>5*1024*1024)throw Error('存档文件超过 5 MB。');const next=unpackSave(JSON.parse(await file.text()));if(confirm('导入并替换当前自动存档？'))activateSave(next)}catch(e){saveStatus(e.message||'导入失败。')}})();return}
   if(field.id==='hero-name') profile.name=field.value;
   if(field.id==='hero-role') profile.role=field.value;
   if(field.id==='hero-background') profile.background=field.value;
@@ -754,6 +873,9 @@ document.addEventListener('click',event=>{
   const [action,arg]=button.dataset.action.split(':');
   if(['home','resume','new','prev','next'].includes(action)){changePage(action);return}
   if(action==='settings'){if(!busy) settings();return}
+  if(action==='saves'){if(!busy)savesDialog();return}
+  if(action.startsWith('slot-')){slotAction(action,arg);return}
+  if(action==='save-export'){exportSave();return}
   if(action==='close'){close();return}
   if(action==='credits'){credits();return}
   if(action==='api-test'||action==='api-off'){apiAction(action);return}
@@ -764,27 +886,28 @@ document.addEventListener('click',event=>{
     case 'move': move(arg);break;
     case 'gallery': gallery();break;
     case 'cg': gallery(arg);break;
-    case 'encounter': queueEncounter(arg);save();render();break;
+    case 'encounter': if(!busy&&!state.narrative&&!state.reportQueue&&!state.pending&&!state.battle&&validEncounter(arg)){checkpoint('调查遭遇');localReceipt('encounter',{id:arg});queueEncounter(arg);save();render()}break;
     case 'suggest': advance(place().actions[Number(arg)]);break;
-    case 'fight': beginBattle();break;
+    case 'fight': if(!busy&&state.pending){checkpoint('进入战斗');beginBattle()}break;
     case 'battle': battleDialog();break;
     case 'turn': takeTurn(arg);break;
     case 'battle-end': leaveBattle(); break;
     case 'report-retry': continueBattleStory(); break;
     case 'report-skip':
-      if(state.reportQueue&&!busy){state.reportQueue=null; notice='';save();render()}
+      if(state.reportQueue&&!busy){checkpoint('跳过战后剧情');localReceipt('skip-report',{id:state.reportQueue});state.reportQueue=null; notice='';save();render()}
       break;
     case 'reports': reportsDialog(); break;
     case 'journal': storyJournal(); break;
+    case 'rollback': if(!busy&&confirm('回滚上一操作？')){try{rollback()}catch(e){notice=e.message;render()}}break;
     case 'extract-retry': retryExtraction(); break;
     case 'extract-skip':
-      if(!busy&&state.narrative){commitNarrative(state.narrative,[]);render()}
+      if(!busy&&state.narrative){commitNarrative(state.narrative,[],{skipped:true});render()}
       break;
     case 'decline':
-      if(state.pending){state.pending=null;append('旅人','你退回原来的位置。遭遇仍可再次调查。');save();render()}
+      if(state.pending&&!busy){checkpoint('拒绝战斗');localReceipt('decline',{id:state.pending});state.pending=null;append('旅人','你退回原来的位置。遭遇仍可再次调查。');save();render()}
       break;
     case 'rest':
-      if(state.place==='town'&&!state.pending&&!state.battle&&!state.reportQueue&&!state.narrative&&!busy){recover();append('渡铃镇','你在邮局旁的旅舍休整，队伍恢复全部生命和法力。');save();render()}
+      if(state.place==='town'&&!state.pending&&!state.battle&&!state.reportQueue&&!state.narrative&&!busy){checkpoint('休整');localReceipt('rest');recover();append('渡铃镇','你在邮局旁的旅舍休整，队伍恢复全部生命和法力。');save();render()}
       break;
   }
 });

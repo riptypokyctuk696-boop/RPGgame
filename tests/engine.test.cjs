@@ -1,0 +1,34 @@
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),assert=require('node:assert/strict');
+const source=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8').split('<script>')[1].split('</script>')[0];
+const db=new Map(),node=()=>({innerHTML:'',textContent:'',open:false,addEventListener(){},showModal(){this.open=true},close(){this.open=false},querySelectorAll(){return []},scrollHeight:0,scrollTop:0});
+const nodes=new Map();
+const ctx=vm.createContext({console,JSON,Date,URL,Blob,AbortSignal,confirm:()=>true,document:{getElementById(id){if(!nodes.has(id))nodes.set(id,node());return nodes.get(id)},addEventListener(){},createElement:node},localStorage:{getItem:k=>db.get(k)??null,setItem:(k,v)=>db.set(k,String(v)),removeItem:k=>db.delete(k)},setTimeout,clearTimeout});
+vm.runInContext(source,ctx);
+function run(s){return vm.runInContext(s,ctx)}
+function check(name,expr){assert.equal(run(expr),true,name);console.log('PASS',name)}
+run('profile.name="旅人"; generateOpening()');
+check('offline opening', 'state.place==="town" && state.archive.length===1 && state.receipts.length===1');
+run('move("tower")');check('disconnected route blocked','state.place==="town"');
+run('move("forest")');check('map checkpoint','state.place==="forest" && state.checkpoints.length===1');
+run('rollback()');check('map rollback','state.place==="town" && state.archive.length===1 && state.receipts.length===1');
+run('for(let n=0;n<175;n++)append("诺菈",n===0?"我们约定寻找遗落的银铃。":"普通行路记录 "+n);save()');
+check('long-term Chinese retrieval','state.archive.length===176&&state.log.length===160&&recallMemory("寻找银铃的约定").some(r=>r.text.includes("遗落的银铃"))');
+check('archive persistent','read(SAVE_KEY).archive.length===176');
+run('checkpoint("semantic");stageNarrative("action","你接过铜印。诺菈答应与你一起寻找银铃。","接下委托");globalThis.t=state.narrative;globalThis.events=[{type:"scene",id:"seal",quote:"你接过铜印"},{type:"fact",id:"memory",quote:"诺菈答应与你一起寻找银铃"}];commitNarrative(t,events);commitNarrative(t,events)');
+check('semantic idempotency and fact','state.storyFlags.seal===true&&state.facts.length===1&&state.receipts.filter(r=>r.id===t.id).length===1');
+run('rollback()');check('semantic rollback','!state.storyFlags.seal&&state.facts.length===0&&state.narrative===null');
+run('move("forest");checkpoint("encounter");queueEncounter("mill");beginBattle();takeTurn("attack")');
+check('combat checkpoint','state.battle.enemy.hp<state.battle.enemy.max&&state.receipts.some(r=>r.kind==="combat-action")');
+run('rollback()');check('combat restored','state.battle.enemy.hp===state.battle.enemy.max&&state.battle.actor===0');
+run('state.party[0].hp-=10;save();takeTurn("potion")');check('potion consumption','state.potions===1');
+run('rollback()');check('potion rollback','state.potions===2&&state.party[0].hp===state.party[0].max-10');
+run('state.battle.enemy.hp=1;takeTurn("attack")');check('victory settled','state.xp===12&&state.reports.length===1&&state.clear.includes("mill")');
+run('rollback()');check('victory rollback','state.xp===0&&state.reports.length===0&&!state.clear.includes("mill")&&state.gallery.length===0');
+run('slotAction("slot-save","1")');check('slot persisted','read(SLOT_KEY+1).data.xp===0');
+check('export import round trip','JSON.stringify(unpackSave(packSave()))===JSON.stringify(state)');
+check('invalid import rejected','(()=>{try{unpackSave({place:"nonsense"});return false}catch{return true}})()');
+run('globalThis.legacy=clone(state);for(const k of ["schema","archive","receipts","checkpoints","facts","txSequence"])delete legacy[k];globalThis.migrated=normalizeSave(legacy)');
+check('v1 migration','migrated.schema===2&&migrated.archive.length===legacy.log.length&&migrated.party.length===legacy.party.length');
+check('malformed model JSON rejected','(()=>{try{parseEvents("{\\\"events\\\":[null]}");return false}catch{return true}})()');
+check('legitimate empty result accepted','parseEvents("{\\\"events\\\":[]}").length===0');
+console.log('All engine checks passed.');
